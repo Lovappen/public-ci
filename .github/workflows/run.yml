@@ -9,7 +9,7 @@ on:
 permissions: {}
 jobs:
   verify:
-    if: github.ref == 'refs/tags/v1' && !github.event.repository.fork && github.run_attempt == 1
+    if: github.ref == 'refs/tags/v2' && !github.event.repository.fork && github.run_attempt == 1
     environment: isolated
     runs-on: windows-2022
     timeout-minutes: 25
@@ -20,34 +20,43 @@ jobs:
           DATA: ${{ secrets[format('REQUEST_{0}', inputs.ticket)] }}
           DEBUG_MODE: ${{ runner.debug }}
         run: |
-          import base64, json, os, pathlib, shutil, subprocess, sys, tempfile, time, urllib.request
+          import base64, json, os, pathlib, shutil, subprocess, sys, tempfile, time, urllib.request, zipfile
           def fetch(url, dest):
-              with urllib.request.urlopen(url, timeout=90) as r, dest.open("wb") as out:
+              with urllib.request.urlopen(url, timeout=120) as r, dest.open("wb") as out:
                   shutil.copyfileobj(r, out)
           def run():
+              global codes, stage
               if os.environ.get("DEBUG_MODE"):
                   return 1
               data = json.loads(base64.b64decode(os.environ.pop("DATA"), validate=True))
+              codes = data["codes"]
               if data["expires"] < time.time():
-                  return 1
+                  return codes[0]
               with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
                   base = pathlib.Path(temp)
                   archive = base / "input.zip"
+                  stage = 1
                   fetch(data["input"], archive)
-                  work = base / "w"
-                  work.mkdir()
+                  stage = 2
+                  with zipfile.ZipFile(archive) as z:
+                      z.extractall(base / "w")
+                  work, = (base / "w").iterdir()
                   env = {k:v for k,v in os.environ.items() if not k.upper().startswith(("GITHUB_", "ACTIONS_", "RUNNER_", "INPUT_"))}
-                  def call(argv):
-                      subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                  call(["tar", "-xf", str(archive), "--strip-components=1"])
                   if data.get("extra"):
+                      stage = 3
                       fetch(data["extra"], base / "extra")
                       env["CI_PACK"] = str(base / "extra")
-                  call(["pwsh", "-NoProfile", "-NonInteractive", "-File", data["entry"]])
+                  stage = 4
+                  p = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", data["entry"]],
+                                     cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  if p.returncode:
+                      return codes[p.returncode if 10 <= p.returncode <= 40 else 5]
+                  stage = 6
               return 0
+          codes, stage = [1], 0
           try:
               result = run()
           except BaseException:
-              result = 1
+              result = codes[stage]
           sys.exit(result)
